@@ -15,10 +15,12 @@ on:
         required: false
         type: string
 
+# Only attest-platform and finalize sign. They ask for id-token and
+# attestations write themselves, so the jobs that run third-party tools
+# (Homebrew, nfpm, osv-scanner, libsodium's autotools) cannot mint an
+# attestation that names this workflow.
 permissions:
   contents: read
-  id-token: write
-  attestations: write
 
 env:
   # Disable deadlock detection for release builds
@@ -42,17 +44,26 @@ jobs:
       channel: ${{ steps.parse.outputs.channel }}
       network: ${{ steps.parse.outputs.network }}
       source_date_epoch: ${{ steps.parse.outputs.source_date_epoch }}
+      pkg_name: ${{ steps.pkgname.outputs.pkg_name }}
+      devtools_pkg_name: ${{ steps.pkgname.outputs.devtools_pkg_name }}
+      conflicts_pkg_name: ${{ steps.pkgname.outputs.conflicts_pkg_name }}
+      conflicts_devtools_pkg_name: ${{ steps.pkgname.outputs.conflicts_devtools_pkg_name }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
       - name: Parse version and channel
         id: parse
+        # The inputs are read from the environment, not substituted into the
+        # script, so a crafted value cannot run as shell in this job.
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+          DISPATCH_CHANNEL: ${{ inputs.channel }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             # Manual trigger - use inputs directly
-            VERSION="${{ inputs.version }}"
-            CHANNEL="${{ inputs.channel }}"
+            VERSION="${DISPATCH_VERSION}"
+            CHANNEL="${DISPATCH_CHANNEL}"
           else
             # Tag trigger - parse from tag
             # Expected format: v{major}.{minor}.{patch}-{channel}
@@ -79,8 +90,10 @@ jobs:
             VERSION="${VERSION%-${CHANNEL}}"
           fi
 
-          # Validate version format (major.minor.patch)
-          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          # Validate version format (major.minor.patch). [[ =~ ]] matches the
+          # whole value; grep would pass a multi-line value with one good line,
+          # and the rest would become extra lines in GITHUB_OUTPUT.
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Error: Invalid version format: ${VERSION}"
             echo "Expected format: major.minor.patch (e.g., 4.5.0)"
             echo "Tag format should be: v{major}.{minor}.{patch}-{channel}"
@@ -110,6 +123,43 @@ jobs:
           echo "  Version: ${VERSION}"
           echo "  Channel: ${CHANNEL}"
           echo "  Network: ${NETWORK}"
+
+      # rebuild_linux.sh runs this step too, so the names are computed in one
+      # place.
+      - name: Compute package names
+        id: pkgname
+        env:
+          CHANNEL: ${{ steps.parse.outputs.channel }}
+        run: |
+          # Each channel has its own package name, as in the earlier packaging
+          # scripts. A nightly or dev package is then a new install on a node
+          # running another channel, which deb/algorand-preinstall.sh refuses,
+          # rather than an upgrade of the algorand package.
+          PKG_NAME=$(scripts/compute_package_name.sh "$CHANNEL")
+          DEVTOOLS_PKG_NAME=$(scripts/compute_package_name.sh "$CHANNEL" algorand-devtools)
+          # nightly and dev declare no conflicts or replaces (nfpm drops the
+          # empty entries), so dpkg and rpm also refuse to overwrite another
+          # channel's files with theirs.
+          case "$CHANNEL" in
+            stable)
+              CONFLICTS_PKG_NAME="algorand-beta"
+              CONFLICTS_DEVTOOLS_PKG_NAME="algorand-devtools-beta"
+              ;;
+            beta)
+              CONFLICTS_PKG_NAME="algorand"
+              CONFLICTS_DEVTOOLS_PKG_NAME="algorand-devtools"
+              ;;
+            *)
+              CONFLICTS_PKG_NAME=""
+              CONFLICTS_DEVTOOLS_PKG_NAME=""
+              ;;
+          esac
+          echo "pkg_name=${PKG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "devtools_pkg_name=${DEVTOOLS_PKG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "conflicts_pkg_name=${CONFLICTS_PKG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "conflicts_devtools_pkg_name=${CONFLICTS_DEVTOOLS_PKG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Package name: ${PKG_NAME}"
+          echo "Devtools package name: ${DEVTOOLS_PKG_NAME}"
 
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
@@ -199,8 +249,6 @@ jobs:
 
       - name: Setup build environment
         uses: ./.github/actions/setup-build
-        with:
-          cache-prefix: release-${{ matrix.os }}-${{ matrix.arch }}
 
       - name: Build binaries
         run: |
@@ -255,8 +303,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # nfpm is built here and writes the packages that are attested, so it
+      # is compiled from source rather than from a cache another run wrote.
       - name: Setup Go
         uses: ./.github/actions/setup-go
+        with:
+          cache: 'false'
 
       - name: Download build artifacts
         uses: actions/download-artifact@v7
@@ -268,28 +320,6 @@ jobs:
         run: |
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.45.0
           echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
-
-      - name: Compute package names
-        id: pkgname
-        run: |
-          # Only beta channel uses algorand-beta, others use algorand
-          if [ "$CHANNEL" = "beta" ]; then
-            PKG_NAME="algorand-beta"
-            DEVTOOLS_PKG_NAME="algorand-devtools-beta"
-            CONFLICTS_PKG_NAME="algorand"
-            CONFLICTS_DEVTOOLS_PKG_NAME="algorand-devtools"
-          else
-            PKG_NAME="algorand"
-            DEVTOOLS_PKG_NAME="algorand-devtools"
-            CONFLICTS_PKG_NAME="algorand-beta"
-            CONFLICTS_DEVTOOLS_PKG_NAME="algorand-devtools-beta"
-          fi
-          echo "pkg_name=${PKG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "devtools_pkg_name=${DEVTOOLS_PKG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "conflicts_pkg_name=${CONFLICTS_PKG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "conflicts_devtools_pkg_name=${CONFLICTS_DEVTOOLS_PKG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Package name: ${PKG_NAME}"
-          echo "Devtools package name: ${DEVTOOLS_PKG_NAME}"
 
       - name: Locate binaries
         id: binaries
@@ -355,10 +385,10 @@ jobs:
           BINDIR: ${{ steps.binaries.outputs.bindir }}
           TOOLSDIR: ${{ steps.binaries.outputs.toolsdir }}
           SRCDIR: ${{ github.workspace }}
-          PKG_NAME: ${{ steps.pkgname.outputs.pkg_name }}
-          DEVTOOLS_PKG_NAME: ${{ steps.pkgname.outputs.devtools_pkg_name }}
-          CONFLICTS_PKG_NAME: ${{ steps.pkgname.outputs.conflicts_pkg_name }}
-          CONFLICTS_DEVTOOLS_PKG_NAME: ${{ steps.pkgname.outputs.conflicts_devtools_pkg_name }}
+          PKG_NAME: ${{ needs.prepare.outputs.pkg_name }}
+          DEVTOOLS_PKG_NAME: ${{ needs.prepare.outputs.devtools_pkg_name }}
+          CONFLICTS_PKG_NAME: ${{ needs.prepare.outputs.conflicts_pkg_name }}
+          CONFLICTS_DEVTOOLS_PKG_NAME: ${{ needs.prepare.outputs.conflicts_devtools_pkg_name }}
         run: |
           mkdir -p dist
 
@@ -382,10 +412,10 @@ jobs:
           BINDIR: ${{ steps.binaries.outputs.bindir }}
           TOOLSDIR: ${{ steps.binaries.outputs.toolsdir }}
           SRCDIR: ${{ github.workspace }}
-          PKG_NAME: ${{ steps.pkgname.outputs.pkg_name }}
-          DEVTOOLS_PKG_NAME: ${{ steps.pkgname.outputs.devtools_pkg_name }}
-          CONFLICTS_PKG_NAME: ${{ steps.pkgname.outputs.conflicts_pkg_name }}
-          CONFLICTS_DEVTOOLS_PKG_NAME: ${{ steps.pkgname.outputs.conflicts_devtools_pkg_name }}
+          PKG_NAME: ${{ needs.prepare.outputs.pkg_name }}
+          DEVTOOLS_PKG_NAME: ${{ needs.prepare.outputs.devtools_pkg_name }}
+          CONFLICTS_PKG_NAME: ${{ needs.prepare.outputs.conflicts_pkg_name }}
+          CONFLICTS_DEVTOOLS_PKG_NAME: ${{ needs.prepare.outputs.conflicts_devtools_pkg_name }}
         run: |
           # Build main algorand package
           nfpm pkg \
@@ -514,23 +544,10 @@ jobs:
           name: packages-linux-${{ matrix.arch }}
           path: packages/
 
-      - name: Compute package name
-        id: pkgname
-        run: |
-          if [ "$CHANNEL" = "beta" ]; then
-            PKG_NAME="algorand-beta"
-            DEVTOOLS_PKG_NAME="algorand-devtools-beta"
-          else
-            PKG_NAME="algorand"
-            DEVTOOLS_PKG_NAME="algorand-devtools"
-          fi
-          echo "pkg_name=${PKG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "devtools_pkg_name=${DEVTOOLS_PKG_NAME}" >> "$GITHUB_OUTPUT"
-
       - name: Test Debian package installation
         if: matrix.pkg_type == 'deb'
         run: |
-          PKG_NAME="${{ steps.pkgname.outputs.pkg_name }}"
+          PKG_NAME="${{ needs.prepare.outputs.pkg_name }}"
           DEB_FILE="packages/algorand_${CHANNEL}_linux-${{ matrix.arch }}_${VERSION}.deb"
 
           echo "Testing: ${DEB_FILE}"
@@ -572,8 +589,8 @@ jobs:
       - name: Test RPM package installation
         if: matrix.pkg_type == 'rpm'
         run: |
-          PKG_NAME="${{ steps.pkgname.outputs.pkg_name }}"
-          DEVTOOLS_PKG_NAME="${{ steps.pkgname.outputs.devtools_pkg_name }}"
+          PKG_NAME="${{ needs.prepare.outputs.pkg_name }}"
+          DEVTOOLS_PKG_NAME="${{ needs.prepare.outputs.devtools_pkg_name }}"
           RPM_ARCH="${{ matrix.arch == 'amd64' && 'x86_64' || 'aarch64' }}"
           RPM_FILE="packages/${PKG_NAME}-${VERSION}-1.${RPM_ARCH}.rpm"
 
@@ -660,8 +677,11 @@ jobs:
           done
 
       - name: Generate SBOM
-        uses: anchore/sbom-action@v0
+        # Pinned by commit, with syft pinned too: this job can sign as the
+        # release workflow, and a moved tag would run unreviewed code here.
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
+          syft-version: v1.57.2
           path: extracted
           format: spdx-json
           output-file: sbom/sbom_${{ env.CHANNEL }}_${{ matrix.platform }}_${{ env.VERSION }}.spdx.json
@@ -749,8 +769,6 @@ jobs:
       # Go version, whose standard library is what ships.
       - name: Setup build environment
         uses: ./.github/actions/setup-build
-        with:
-          cache-prefix: release-scan
 
       - name: Install and run osv-scanner
         run: |
